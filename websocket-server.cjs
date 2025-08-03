@@ -206,6 +206,51 @@ app.ws('/ws/collaboration/:schemaId', (ws, req) => {
           
           console.log(`🔄 Schema change: ${message.changeType} by ${message.username || message.userId}`);
           break;
+
+        case 'database_operation':
+          // Handle database operations (create table, update table, etc.)
+          if (!message.operation || !message.data) {
+            ws.send(JSON.stringify({
+              type: 'error',
+              message: 'Invalid database_operation format. Expected operation and data.'
+            }));
+            break;
+          }
+
+          const dbOperationMessage = {
+            type: 'database_operation',
+            operation: message.operation, // 'create_table', 'update_table', 'delete_table', 'add_relationship', etc.
+            data: message.data,
+            userId: message.userId,
+            username: message.username,
+            timestamp: new Date().toISOString()
+          };
+
+          broadcastToSchema(schemaId, dbOperationMessage, message.userId);
+          console.log(`🗄️ Database operation: ${message.operation} by ${message.username || message.userId}`);
+          break;
+
+        case 'workspace_sync':
+          // Handle full workspace synchronization
+          if (!message.workspaceData) {
+            ws.send(JSON.stringify({
+              type: 'error',
+              message: 'Invalid workspace_sync format. Expected workspaceData.'
+            }));
+            break;
+          }
+
+          const workspaceSyncMessage = {
+            type: 'workspace_sync',
+            workspaceData: message.workspaceData,
+            userId: message.userId,
+            username: message.username,
+            timestamp: new Date().toISOString()
+          };
+
+          broadcastToSchema(schemaId, workspaceSyncMessage, message.userId);
+          console.log(`🔄 Workspace sync broadcast by ${message.username || message.userId}`);
+          break;
           
         case 'user_selection':
           // Broadcast user selection to other users

@@ -272,22 +272,34 @@ app.post('/api/users/validate', async (req, res) => {
 app.post('/api/invitations', authenticate, async (req, res) => {
   try {
     console.log('Creating invitation:', req.body);
-    const { workspaceId, inviterUsername, inviteeUsername, role, joinCode } = req.body;
+    const { 
+      workspaceId, 
+      inviterUsername, 
+      inviteeUsername, 
+      role, 
+      joinCode, 
+      memberExpiryDuration,
+      memberExpiresAt 
+    } = req.body;
+    
     if (!workspaceId || !inviterUsername || !inviteeUsername || !role || !joinCode) {
       return res.status(400).json({
         error: 'Missing required fields: workspaceId, inviterUsername, inviteeUsername, role, joinCode'
       });
     }
+    
     const existingInvitation = await Invitation.findOne({
       workspaceId,
       inviteeUsername,
       status: 'pending'
     });
+    
     if (existingInvitation) {
       return res.status(400).json({
         error: 'User already has a pending invitation for this workspace'
       });
     }
+    
     const invitationData = {
       workspaceId,
       inviterUsername,
@@ -296,11 +308,15 @@ app.post('/api/invitations', authenticate, async (req, res) => {
       joinCode: joinCode.toUpperCase(),
       createdAt: new Date(),
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      memberExpiryDuration: memberExpiryDuration || 'never',
+      memberExpiresAt: memberExpiresAt ? new Date(memberExpiresAt) : null,
       status: 'pending'
     };
+    
     const inv = new Invitation(invitationData);
     await inv.save();
     console.log('Invitation saved successfully:', inv._id);
+    
     res.status(201).json({
       id: inv._id,
       workspaceId: inv.workspaceId,
@@ -310,6 +326,8 @@ app.post('/api/invitations', authenticate, async (req, res) => {
       joinCode: inv.joinCode,
       createdAt: inv.createdAt,
       expiresAt: inv.expiresAt,
+      memberExpiryDuration: inv.memberExpiryDuration,
+      memberExpiresAt: inv.memberExpiresAt,
       status: inv.status
     });
   } catch (err) {
@@ -375,6 +393,8 @@ app.post('/api/invitations/validate', authenticate, async (req, res) => {
         joinCode: invitation.joinCode,
         createdAt: invitation.createdAt,
         expiresAt: invitation.expiresAt,
+        memberExpiryDuration: invitation.memberExpiryDuration,
+        memberExpiresAt: invitation.memberExpiresAt,
         status: invitation.status
       }
     });
@@ -414,7 +434,7 @@ app.put('/api/invitations/:id', authenticate, async (req, res) => {
 app.post('/api/members', authenticate, async (req, res) => {
   try {
     console.log('Creating workspace member:', req.body);
-    const { workspaceId, id, username, role } = req.body;
+    const { workspaceId, id, username, role, expiresAt, invitedBy } = req.body;
     if (!workspaceId || !id || !username || !role) {
       return res.status(400).json({
         error: 'Missing required fields: workspaceId, id, username, role'
@@ -429,12 +449,26 @@ app.post('/api/members', authenticate, async (req, res) => {
         error: 'User is already a member of this workspace'
       });
     }
+
+    // Set permissions based on role
+    const permissions = {
+      canEditSchema: role === 'editor' || role === 'owner',
+      canInviteMembers: role === 'owner',
+      canRemoveMembers: role === 'owner',
+      canModifyRoles: role === 'owner'
+    };
+
     const memberData = {
       workspaceId,
       id,
       username,
       role,
-      joinedAt: new Date()
+      joinedAt: new Date(),
+      expiresAt: expiresAt ? new Date(expiresAt) : null,
+      invitedBy: invitedBy || null,
+      permissions,
+      isActive: true,
+      lastActiveAt: new Date()
     };
     const m = new Member(memberData);
     await m.save();
@@ -445,7 +479,12 @@ app.post('/api/members', authenticate, async (req, res) => {
       memberId: m.id,
       username: m.username,
       role: m.role,
-      joinedAt: m.joinedAt
+      joinedAt: m.joinedAt,
+      expiresAt: m.expiresAt,
+      invitedBy: m.invitedBy,
+      permissions: m.permissions,
+      isActive: m.isActive,
+      lastActiveAt: m.lastActiveAt
     });
   } catch (err) {
     console.error('Error saving member:', err);
@@ -863,211 +902,4 @@ app.ws('/ws/collaboration/:schemaId', (ws, req) => {
   ws.on('message', msg => {
     try {
       const message = JSON.parse(msg.toString());
-      console.log(`👥 [${clientId}] Received message:`, message.type, message);
-      let broadcastMessage = null;
-      switch (message.type) {
-        case 'cursor_update':
-          if (message.cursor && message.cursor.userId) {
-            broadcastMessage = {
-              type: 'cursor_update',
-              data: {
-                userId: message.cursor.userId,
-                username: message.cursor.username || 'Unknown User',
-                position: message.cursor.position || { x: 0, y: 0 },
-                color: message.cursor.color || '#3B82F6',
-                lastSeen: message.cursor.lastSeen || new Date().toISOString()
-              },
-              timestamp: new Date().toISOString(),
-              schemaId,
-              clientId
-            };
-          } else {
-            console.warn(`👥 [${clientId}] Invalid cursor_update message structure:`, message);
-          }
-          break;
-        case 'user_join':
-          if (message.userId && message.username) {
-            broadcastMessage = {
-              type: 'user_joined',
-              user: {
-                id: message.userId,
-                username: message.username,
-                color: message.color || '#3B82F6'
-              },
-              timestamp: new Date().toISOString(),
-              schemaId,
-              clientId
-            };
-          }
-          break;
-        case 'user_leave':
-          if (message.userId) {
-            broadcastMessage = {
-              type: 'user_left',
-              userId: message.userId,
-              timestamp: new Date().toISOString(),
-              schemaId,
-              clientId
-            };
-          }
-          break;
-        case 'schema_change':
-          broadcastMessage = {
-            type: 'schema_change',
-            changeType: message.changeType,
-            data: message.data,
-            userId: message.userId,
-            timestamp: message.timestamp || new Date().toISOString(),
-            schemaId,
-            clientId
-          };
-          break;
-        case 'user_selection':
-        case 'presence_update':
-          broadcastMessage = {
-            ...message,
-            timestamp: message.timestamp || new Date().toISOString(),
-            schemaId,
-            clientId
-          };
-          break;
-        case 'ping':
-          ws.send(JSON.stringify({
-            type: 'pong',
-            timestamp: new Date().toISOString(),
-            clientId
-          }));
-          return;
-        default:
-          console.log(`👥 [${clientId}] Unknown message type: ${message.type}`);
-          broadcastMessage = {
-            ...message,
-            timestamp: new Date().toISOString(),
-            schemaId,
-            clientId
-          };
-      }
-      if (broadcastMessage) {
-        const broadcastData = JSON.stringify(broadcastMessage);
-        let broadcastCount = 0;
-        wsInstance.getWss().clients.forEach(client => {
-          if (client !== ws && client.readyState === 1) {
-            try {
-              client.send(broadcastData);
-              broadcastCount++;
-            } catch (error) {
-              console.error(`👥 [${clientId}] Failed to broadcast to client:`, error);
-            }
-          }
-        });
-        console.log(`👥 [${clientId}] Broadcasted ${message.type} to ${broadcastCount} clients`);
-      }
-    } catch (error) {
-      console.error(`👥 [${clientId}] Error processing message:`, error);
-    }
-  });
-  ws.on('close', (code, reason) => {
-    console.log(`👥 [${clientId}] Socket closed - Code: ${code}, Reason: ${reason}`);
-    clearInterval(heartbeat);
-    if (code !== 1000) {
-      const leaveMessage = JSON.stringify({
-        type: 'user_left',
-        clientId,
-        timestamp: new Date().toISOString(),
-        schemaId,
-        reason: 'unexpected_disconnect'
-      });
-      wsInstance.getWss().clients.forEach(client => {
-        if (client.readyState === 1) {
-          try {
-            client.send(leaveMessage);
-          } catch (error) {
-            console.error(`👥 Failed to broadcast leave message:`, error);
-          }
-        }
-      });
-    }
-  });
-  ws.on('error', (error) => {
-    console.error(`👥 [${clientId}] Socket error:`, error);
-    clearInterval(heartbeat);
-  });
-  ws.on('pong', () => {
-    console.log(`👥 [${clientId}] Pong received`);
-  });
-});
-
-app.ws('/ws/portfolio-updates', (ws, req) => {
-  const clientId = `portfolio_${Date.now()}`;
-  console.log(`📋 [${clientId}] Client subscribed to portfolio-updates`);
-  ws.send(JSON.stringify({
-    type: 'portfolio_connection_established',
-    clientId,
-    timestamp: new Date().toISOString()
-  }));
-  const heartbeat = setInterval(() => {
-    if (ws.readyState === 1) {
-      try {
-        ws.ping();
-      } catch (error) {
-        console.error(`📋 [${clientId}] Ping failed:`, error);
-        clearInterval(heartbeat);
-      }
-    } else {
-      console.log(`📋 [${clientId}] WebSocket not ready, clearing heartbeat`);
-      clearInterval(heartbeat);
-    }
-  }, 60000);
-  ws.on('message', msg => {
-    try {
-      const message = JSON.parse(msg.toString());
-      console.log(`📋 [${clientId}] Received message:`, message.type);
-      wsInstance.getWss().clients.forEach(client => {
-        if (client !== ws && client.readyState === 1) {
-          client.send(msg);
-        }
-      });
-    } catch (error) {
-      console.error(`📋 [${clientId}] Error processing message:`, error);
-    }
-  });
-  ws.on('close', (code, reason) => {
-    console.log(`📋 [${clientId}] Socket closed - Code: ${code}, Reason: ${reason}`);
-    clearInterval(heartbeat);
-  });
-  ws.on('error', (error) => {
-    console.error(`📋 [${clientId}] Socket error:`, error);
-    clearInterval(heartbeat);
-  });
-  ws.on('pong', () => {
-    console.log(`📋 [${clientId}] Pong received`);
-  });
-});
-
-// Serve static files in production
-if (process.env.NODE_ENV === 'production') {
-  const distPath = path.join(__dirname, "dist");
-  app.use(express.static(distPath));
-  app.get(/^\/(?!api|ws).*/, (req, res) => {
-    res.sendFile(path.join(distPath, "index.html"));
-  });
-}
-
-// Global error handler
-app.use((err, req, res, next) => {
-  console.error('❌ Unhandled error:', err);
-  res.status(500).json({
-    message: 'Internal Server Error',
-    error: process.env.NODE_ENV === 'development' ? err.message : 'Something went wrong'
-  });
-});
-
-// Start server
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Server started successfully!`);
-  console.log(`📡 Port: ${process.env.SERVER_PORT || 5000}`);
-  console.log(`🌐 Environment: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`🗄️ MongoDB: ${process.env.MONGO_URL ? 'Connected' : 'Not configured'}`);
-  console.log(`📧 SMTP: ${process.env.SMTP_HOST || 'Not configured'}`);
-  console.log(`💳 PayPal: ${process.env.PAYPAL_CLIENT_ID ? 'Configured' : 'Not configured'}`);
-});
+      console.log(`

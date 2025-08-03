@@ -165,8 +165,18 @@ export default class CollaborationService {
         break;
         
       case 'schema_change':
-        console.log('🔄 Schema changed:', message.changeType);
+        console.log('🔄 Schema change received:', message.changeType);
         this.emit('schema_change', message);
+        break;
+
+      case 'database_operation':
+        console.log('🗄️ Database operation received:', message.operation);
+        this.emit('database_operation', message);
+        break;
+
+      case 'workspace_sync':
+        console.log('🔄 Workspace sync received from:', message.username);
+        this.emit('workspace_sync', message);
         break;
         
       case 'user_selection':
@@ -226,6 +236,27 @@ export default class CollaborationService {
       type: 'schema_change',
       changeType: change.type,
       data: change.data,
+      userId: this.currentUser!.id,
+      username: this.currentUser!.username,
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  sendDatabaseOperation(operation: string, data: any) {
+    this.sendMessage({
+      type: 'database_operation',
+      operation,
+      data,
+      userId: this.currentUser!.id,
+      username: this.currentUser!.username,
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  sendWorkspaceSync(workspaceData: any) {
+    this.sendMessage({
+      type: 'workspace_sync',
+      workspaceData,
       userId: this.currentUser!.id,
       username: this.currentUser!.username,
       timestamp: new Date().toISOString()
