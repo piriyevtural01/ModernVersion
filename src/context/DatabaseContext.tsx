@@ -84,6 +84,16 @@ export interface WorkspaceMember {
   username: string;
   role: 'owner' | 'editor' | 'viewer';
   joinedAt: Date;
+  expiresAt?: Date; // Member müddəti
+  invitedBy?: string; // Kim tərəfindən dəvət edilib
+  permissions?: {
+    canEditSchema: boolean;
+    canInviteMembers: boolean;
+    canRemoveMembers: boolean;
+    canModifyRoles: boolean;
+  };
+  isActive?: boolean;
+  lastActiveAt?: Date;
 }
 
 export interface WorkspaceInvitation {
@@ -96,6 +106,8 @@ export interface WorkspaceInvitation {
   createdAt: Date;
   expiresAt: Date;
   status: 'pending' | 'accepted' | 'expired';
+  memberExpiryDuration?: '1day' | '1week' | '1month' | 'never';
+  memberExpiresAt?: Date;
 }
 
 export interface Schema {
@@ -175,7 +187,9 @@ export interface DatabaseContextType {
   
   // SQL preview
   generateSQL: () => string;
-  inviteToWorkspace: (invitation: Omit<WorkspaceInvitation, 'id'|'workspaceId'|'createdAt'|'expiresAt'|'status'|'joinCode'>) => Promise<string>;
+  inviteToWorkspace: (invitation: Omit<WorkspaceInvitation, 'id'|'workspaceId'|'createdAt'|'expiresAt'|'status'|'joinCode'> & { 
+    memberExpiryDuration?: '1day' | '1week' | '1month' | 'never' 
+  }) => Promise<string>;
 
 }  
 
@@ -221,6 +235,154 @@ export const DatabaseProvider: React.FC<DatabaseProviderProps> = ({ children }) 
     updatedAt: new Date(),
   });
   const [schemas, setSchemas] = useState<Schema[]>([]);
+
+  // Persistence key for localStorage
+  const STORAGE_KEY = 'database_workspace_state';
+  const TEAM_STORAGE_KEY = 'team_collaboration_state';
+
+  // Save team state to localStorage
+  const saveTeamState = useCallback((schema: Schema) => {
+    try {
+      const teamState = {
+        members: schema.members,
+        invitations: schema.invitations,
+        isShared: schema.isShared,
+        ownerId: schema.ownerId,
+        schemaId: schema.id,
+        lastSaved: new Date().toISOString()
+      };
+      localStorage.setItem(TEAM_STORAGE_KEY, JSON.stringify(teamState));
+      console.log('✅ Team state saved to localStorage:', teamState);
+    } catch (error) {
+      console.error('❌ Failed to save team state:', error);
+    }
+  }, []);
+
+  // Load team state from localStorage
+  const loadTeamState = useCallback(() => {
+    try {
+      const savedState = localStorage.getItem(TEAM_STORAGE_KEY);
+      if (savedState) {
+        const teamState = JSON.parse(savedState);
+        console.log('📦 Loading team state from localStorage:', teamState);
+        
+        // Validate saved state
+        if (teamState.members && Array.isArray(teamState.members)) {
+          return {
+            ...teamState,
+            members: teamState.members.map((member: any) => ({
+              ...member,
+              joinedAt: new Date(member.joinedAt)
+            })),
+            invitations: (teamState.invitations || []).map((inv: any) => ({
+              ...inv,
+              createdAt: new Date(inv.createdAt),
+              expiresAt: new Date(inv.expiresAt)
+            }))
+          };
+        }
+      }
+    } catch (error) {
+      console.error('❌ Failed to load team state:', error);
+    }
+    return null;
+  }, []);
+
+  // Sync with MongoDB and restore team state on page load
+  const restoreTeamCollaboration = useCallback(async () => {
+    console.log('🔄 Restoring team collaboration state...');
+    
+    try {
+      // First try to load from localStorage
+      const localTeamState = loadTeamState();
+      
+      if (localTeamState && localTeamState.schemaId) {
+        console.log('📱 Found local team state, restoring...');
+        
+        setCurrentSchema(prev => ({
+          ...prev,
+          id: localTeamState.schemaId,
+          members: localTeamState.members || prev.members,
+          invitations: localTeamState.invitations || [],
+          isShared: localTeamState.isShared || false,
+          ownerId: localTeamState.ownerId || prev.ownerId,
+          updatedAt: new Date()
+        }));
+        
+        // Try to sync with MongoDB to get latest data
+        try {
+          const response = await fetch(`/api/members?workspaceId=${localTeamState.schemaId}`, {
+            credentials: 'include'
+          });
+          
+          if (response.ok) {
+            const mongoMembers = await response.json();
+            console.log('🗄️ MongoDB members found:', mongoMembers);
+            
+            if (mongoMembers.length > 0) {
+              const formattedMembers = mongoMembers.map((member: any) => ({
+                id: member.id || member.memberId,
+                username: member.username,
+                role: member.role,
+                joinedAt: new Date(member.joinedAt),
+                expiresAt: member.expiresAt ? new Date(member.expiresAt) : undefined
+              }));
+              
+              setCurrentSchema(prev => ({
+                ...prev,
+                members: formattedMembers,
+                isShared: formattedMembers.length > 1,
+                updatedAt: new Date()
+              }));
+              
+              // Update localStorage with MongoDB data
+              saveTeamState({
+                ...currentSchema,
+                members: formattedMembers
+              });
+            }
+          }
+        } catch (mongoError) {
+          console.warn('⚠️ MongoDB sync failed, using localStorage data:', mongoError);
+        }
+      } else {
+        console.log('🆕 No saved team state found, starting fresh');
+        
+        // Ensure current user is always the owner
+        const ownerMember = {
+          id: uuidv4(),
+          username: 'current_user',
+          role: 'owner' as const,
+          joinedAt: new Date()
+        };
+        
+        setCurrentSchema(prev => ({
+          ...prev,
+          members: [ownerMember],
+          ownerId: 'current_user',
+          isShared: false
+        }));
+      }
+    } catch (error) {
+      console.error('❌ Failed to restore team collaboration:', error);
+    }
+  }, [loadTeamState, saveTeamState]);
+
+  // Auto-save team state when it changes
+  useEffect(() => {
+    if (currentSchema.members.length > 0) {
+      saveTeamState(currentSchema);
+    }
+  }, [currentSchema.members, currentSchema.invitations, currentSchema.isShared, saveTeamState]);
+
+  // Restore team state on component mount
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      restoreTeamCollaboration();
+    }, 1000); // Small delay to avoid race conditions
+
+    return () => clearTimeout(timer);
+  }, [restoreTeamCollaboration]);
  
   // Initialize SQL.js
   useEffect(() => {
@@ -303,7 +465,9 @@ export const DatabaseProvider: React.FC<DatabaseProviderProps> = ({ children }) 
   }, []);
 
   const inviteToWorkspace = useCallback(async (
-    invitation: Omit<WorkspaceInvitation, 'id' | 'workspaceId' | 'createdAt' | 'expiresAt' | 'status'| 'joinCode'>
+    invitation: Omit<WorkspaceInvitation, 'id' | 'workspaceId' | 'createdAt' | 'expiresAt' | 'status'| 'joinCode'> & { 
+      memberExpiryDuration?: '1day' | '1week' | '1month' | 'never' 
+    }
   ): Promise<string> => {
     console.log('inviteToWorkspace called with:', invitation);
     
@@ -316,14 +480,35 @@ export const DatabaseProvider: React.FC<DatabaseProviderProps> = ({ children }) 
     
     console.log('Generated join code:', joinCode);
 
+    // Calculate member expiry date based on duration
+    let memberExpiresAt: Date | undefined;
+    const { memberExpiryDuration = 'never', ...invitationData } = invitation;
+    
+    if (memberExpiryDuration !== 'never') {
+      const now = new Date();
+      switch (memberExpiryDuration) {
+        case '1day':
+          memberExpiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+          break;
+        case '1week':
+          memberExpiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+          break;
+        case '1month':
+          memberExpiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+          break;
+      }
+    }
+
     const newInvitation: WorkspaceInvitation = {
-      ...invitation,
+      ...invitationData,
       id: uuidv4(),
       workspaceId: currentSchema.id,
       joinCode,
       createdAt: new Date(),
-      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours
-      status: 'pending'
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // Invitation müddəti - 24 saat
+      status: 'pending',
+      memberExpiryDuration,
+      memberExpiresAt
     };
     
     console.log('Created invitation object:', newInvitation);
@@ -391,7 +576,17 @@ export const DatabaseProvider: React.FC<DatabaseProviderProps> = ({ children }) 
         id: uuidv4(),
         username: invitation.inviteeUsername,
         role: invitation.role,
-        joinedAt: new Date()
+        joinedAt: new Date(),
+        expiresAt: invitation.memberExpiresAt,
+        invitedBy: invitation.inviterUsername,
+        permissions: {
+          canEditSchema: invitation.role === 'editor',
+          canInviteMembers: false, // Yalnız owner dəvət edə bilər
+          canRemoveMembers: false, // Yalnız owner üzv silə bilər
+          canModifyRoles: false   // Yalnız owner rol dəyişə bilər
+        },
+        isActive: true,
+        lastActiveAt: new Date()
       };
       
       setCurrentSchema(prev => ({
@@ -491,6 +686,47 @@ export const DatabaseProvider: React.FC<DatabaseProviderProps> = ({ children }) 
     }
   }, [currentSchema.isShared, syncWorkspaceWithMongoDB]);
 
+  // Real-time collaboration functions
+  const broadcastDatabaseOperation = useCallback((operation: string, data: any) => {
+    if (currentSchema.isShared) {
+      // Broadcast via custom event to collaboration service
+      window.dispatchEvent(new CustomEvent('database-operation', {
+        detail: {
+          operation,
+          data,
+          userId: 'current_user',
+          username: 'current_user',
+          schemaId: currentSchema.id,
+          timestamp: new Date()
+        }
+      }));
+    }
+  }, [currentSchema.isShared, currentSchema.id]);
+
+  const broadcastWorkspaceSync = useCallback(() => {
+    if (currentSchema.isShared) {
+      // Broadcast full workspace data to other members
+      const workspaceData = {
+        schema: currentSchema,
+        tables: currentSchema.tables,
+        relationships: currentSchema.relationships,
+        members: currentSchema.members,
+        lastUpdated: new Date()
+      };
+
+      window.dispatchEvent(new CustomEvent('workspace-sync', {
+        detail: {
+          workspaceData,
+          userId: 'current_user',
+          username: 'current_user',
+          schemaId: currentSchema.id,
+          timestamp: new Date()
+        }
+      }));
+    }
+  }, [currentSchema]);
+
+  // Enhanced addTable with real-time sync
   const addTable = useCallback((table: Omit<Table, 'id' | 'rowCount' | 'data'>) => {
     const newTable: Table = {
       ...table,
@@ -498,35 +734,45 @@ export const DatabaseProvider: React.FC<DatabaseProviderProps> = ({ children }) 
       rowCount: 0,
       data: [],
     };
-    
+
     setCurrentSchema(prev => ({
       ...prev,
       tables: [...prev.tables, newTable],
-      updatedAt: new Date(),
+      updatedAt: new Date()
     }));
 
-    // Create table in SQL engine
-    if (sqlEngine) {
-      const columnDefs = newTable.columns.map(col => {
-        let def = `${col.name} ${col.type}`;
-        if (!col.nullable) def += ' NOT NULL';
-        if (col.defaultValue) def += ` DEFAULT '${col.defaultValue}'`;
-        if (col.isPrimaryKey) def += ' PRIMARY KEY';
-        return def;
-      }).join(', ');
-      
-      const createSQL = `CREATE TABLE ${newTable.name} (${columnDefs})`;
-      try {
-        sqlEngine.run(createSQL);
-      } catch (error) {
-        console.error('Failed to create table in SQL engine:', error);
-      }
-    }
-  }, [sqlEngine]);
+    // Broadcast to other team members
+    broadcastDatabaseOperation('create_table', {
+      table: newTable,
+      operation: 'add'
+    });
 
+    console.log('✅ Table added and broadcasted:', newTable.name);
+  }, [broadcastDatabaseOperation]);
+
+  // Enhanced updateTable with real-time sync
+  const updateTable = useCallback((tableId: string, updates: Partial<Table>) => {
+    setCurrentSchema(prev => ({
+      ...prev,
+      tables: prev.tables.map(table =>
+        table.id === tableId ? { ...table, ...updates } : table
+      ),
+      updatedAt: new Date()
+    }));
+
+    // Broadcast to other team members
+    broadcastDatabaseOperation('update_table', {
+      tableId,
+      updates,
+      operation: 'update'
+    });
+
+    console.log('✅ Table updated and broadcasted:', tableId);
+  }, [broadcastDatabaseOperation]);
+
+  // Enhanced removeTable with real-time sync
   const removeTable = useCallback((tableId: string) => {
-    const table = currentSchema.tables.find(t => t.id === tableId);
-    if (!table) return;
+    const tableToRemove = currentSchema.tables.find(t => t.id === tableId);
 
     setCurrentSchema(prev => ({
       ...prev,
@@ -534,31 +780,18 @@ export const DatabaseProvider: React.FC<DatabaseProviderProps> = ({ children }) 
       relationships: prev.relationships.filter(
         rel => rel.sourceTableId !== tableId && rel.targetTableId !== tableId
       ),
-      indexes: prev.indexes.filter(idx => idx.tableId !== tableId),
-      constraints: prev.constraints.filter(con => con.tableId !== tableId),
-      permissions: prev.permissions.filter(perm => perm.tableId !== tableId),
-      updatedAt: new Date(),
+      updatedAt: new Date()
     }));
 
-    // Drop table in SQL engine
-    if (sqlEngine) {
-      try {
-        sqlEngine.run(`DROP TABLE IF EXISTS ${table.name}`);
-      } catch (error) {
-        console.error('Failed to drop table in SQL engine:', error);
-      }
-    }
-  }, [currentSchema.tables, sqlEngine]);
+    // Broadcast to other team members
+    broadcastDatabaseOperation('delete_table', {
+      tableId,
+      tableName: tableToRemove?.name,
+      operation: 'delete'
+    });
 
-  const updateTable = useCallback((tableId: string, updates: Partial<Table>) => {
-    setCurrentSchema(prev => ({
-      ...prev,
-      tables: prev.tables.map(table =>
-        table.id === tableId ? { ...table, ...updates } : table
-      ),
-      updatedAt: new Date(),
-    }));
-  }, []);
+    console.log('✅ Table removed and broadcasted:', tableId);
+  }, [currentSchema.tables, broadcastDatabaseOperation]);
 
   const duplicateTable = useCallback((tableId: string) => {
     const originalTable = currentSchema.tables.find(t => t.id === tableId);
@@ -1106,6 +1339,83 @@ export const DatabaseProvider: React.FC<DatabaseProviderProps> = ({ children }) 
   },
  
   [currentSchema]);
+
+  // Member expiry management
+  const checkMemberExpiry = useCallback(async () => {
+    const now = new Date();
+    const expiredMembers = currentSchema.members.filter(member => 
+      member.expiresAt && 
+      new Date(member.expiresAt) <= now && 
+      member.isActive !== false &&
+      member.role !== 'owner'
+    );
+
+    if (expiredMembers.length > 0) {
+      console.log(`⏰ Found ${expiredMembers.length} expired members`);
+
+      // Update local state to mark members as inactive
+      setCurrentSchema(prev => ({
+        ...prev,
+        members: prev.members.map(member => {
+          if (expiredMembers.some(expired => expired.id === member.id)) {
+            return {
+              ...member,
+              isActive: false,
+              lastActiveAt: new Date()
+            };
+          }
+          return member;
+        }),
+        updatedAt: new Date()
+      }));
+
+      // Update in MongoDB
+      for (const expiredMember of expiredMembers) {
+        try {
+          await fetch(`/api/members/${expiredMember.id}/activity`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ 
+              isActive: false,
+              lastActiveAt: new Date()
+            })
+          });
+          console.log(`⏰ Deactivated expired member: ${expiredMember.username}`);
+        } catch (error) {
+          console.error(`❌ Failed to deactivate member ${expiredMember.username}:`, error);
+        }
+      }
+
+      // Broadcast member expiry to other team members
+      broadcastDatabaseOperation('members_expired', {
+        expiredMembers: expiredMembers.map(m => ({
+          id: m.id,
+          username: m.username,
+          expiresAt: m.expiresAt
+        })),
+        operation: 'expire'
+      });
+    }
+  }, [currentSchema.members, broadcastDatabaseOperation]);
+
+  // Auto-check member expiry every 30 seconds
+  useEffect(() => {
+    if (currentSchema.isShared && currentSchema.members.length > 1) {
+      const expiryCheckInterval = setInterval(checkMemberExpiry, 30000);
+      
+      // Initial check
+      checkMemberExpiry();
+
+      return () => clearInterval(expiryCheckInterval);
+    }
+  }, [currentSchema.isShared, currentSchema.members.length, checkMemberExpiry]);
+
+  // Manual member expiry check
+  const forceCheckMemberExpiry = useCallback(async () => {
+    await checkMemberExpiry();
+    console.log('🔍 Manual member expiry check completed');
+  }, [checkMemberExpiry]);
 
   const value: DatabaseContextType = {
     currentSchema,

@@ -9,6 +9,8 @@ const InvitationSchema = new Schema({
   joinCode: String,
   createdAt: Date,
   expiresAt: Date,
+  memberExpiryDuration: { type: String, enum: ['1day', '1week', '1month', 'never'], default: 'never' },
+  memberExpiresAt: { type: Date, default: null },
   status: { type: String, enum: ['pending','accepted','expired'], default: 'pending' },
   updatedAt: { type: Date, default: Date.now }
 });
@@ -19,3 +21,4 @@ InvitationSchema.index({ joinCode: 1 });
 InvitationSchema.index({ workspaceId: 1 });
 InvitationSchema.index({ status: 1 });
 InvitationSchema.index({ expiresAt: 1 });
+InvitationSchema.index({ memberExpiresAt: 1 });

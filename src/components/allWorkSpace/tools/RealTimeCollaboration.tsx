@@ -9,9 +9,9 @@ import { collaborationService, CollaborationUser } from '../../../services/colla
 import { mongoService } from '../../../services/mongoService';
 import api from '../../../utils/api';
 
- const getRoleBadgeColor = (role: CollaboratorPresence['role']): string => {
+ const getRoleBadgeColor = (role: CollaboratorPresence['role'] | 'owner'): string => {
   switch (role) {
-
+    case 'owner':  return 'bg-yellow-100 text-yellow-800';
     case 'admin':  return 'bg-purple-100 text-purple-800';
     case 'editor': return 'bg-blue-100   text-blue-800';
     case 'viewer': return 'bg-gray-100   text-gray-800';
@@ -83,6 +83,7 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
   // State for invitation form
   const [inviteUsername, setInviteUsername] = useState('');
   const [inviteRole, setInviteRole] = useState<'editor' | 'viewer'>('editor');
+  const [memberDuration, setMemberDuration] = useState<'1day' | '1week' | '1month' | 'never'>('never');
   const [isInviting, setIsInviting] = useState(false);
   const [inviteError, setInviteError] = useState('');
   const [inviteSuccess, setInviteSuccess] = useState('');
@@ -222,6 +223,17 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
           addRealtimeEvent(message.changeType, message.userId, message.username || 'User', message.data);
         };
 
+        const handleDatabaseOperation = (message: any) => {
+          console.log('🗄️ Database operation received:', message);
+          handleDatabaseOperationEvent(message);
+          addRealtimeEvent(message.operation, message.userId, message.username || 'User', message.data);
+        };
+
+        const handleWorkspaceSync = (message: any) => {
+          console.log('🔄 Workspace sync received:', message);
+          handleWorkspaceSyncEvent(message);
+        };
+
         const handleError = (error: any) => {
           console.error('❌ Collaboration error:', error);
           setConnectionQuality('poor');
@@ -234,6 +246,8 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
         collaborationService.on('user_left', handleUserLeft);
         collaborationService.on('cursor_update', handleCursorUpdate);
         collaborationService.on('schema_change', handleSchemaChange);
+        collaborationService.on('database_operation', handleDatabaseOperation);
+        collaborationService.on('workspace_sync', handleWorkspaceSync);
         collaborationService.on('error', handleError);
 
         // Connect to collaboration service
@@ -247,6 +261,8 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
           collaborationService.off('user_left', handleUserLeft);
           collaborationService.off('cursor_update', handleCursorUpdate);
           collaborationService.off('schema_change', handleSchemaChange);
+          collaborationService.off('database_operation', handleDatabaseOperation);
+          collaborationService.off('workspace_sync', handleWorkspaceSync);
           collaborationService.off('error', handleError);
           collaborationService.disconnect();
         };
@@ -286,6 +302,33 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
       window.removeEventListener('cursor-move', handleCursorMove as EventListener);
     };
   }, [isConnected]);
+
+  // Listen for database operations from DatabaseContext
+  useEffect(() => {
+    const handleDatabaseOperation = (event: CustomEvent) => {
+      const { operation, data, userId, username, schemaId } = event.detail;
+      if (isConnected && collaborationService.isConnectedState() && schemaId === currentSchema?.id) {
+        collaborationService.sendDatabaseOperation(operation, data);
+        console.log('📤 Database operation broadcasted:', operation);
+      }
+    };
+
+    const handleWorkspaceSync = (event: CustomEvent) => {
+      const { workspaceData, userId, username, schemaId } = event.detail;
+      if (isConnected && collaborationService.isConnectedState() && schemaId === currentSchema?.id) {
+        collaborationService.sendWorkspaceSync(workspaceData);
+        console.log('📤 Workspace sync broadcasted');
+      }
+    };
+
+    window.addEventListener('database-operation', handleDatabaseOperation as EventListener);
+    window.addEventListener('workspace-sync', handleWorkspaceSync as EventListener);
+
+    return () => {
+      window.removeEventListener('database-operation', handleDatabaseOperation as EventListener);
+      window.removeEventListener('workspace-sync', handleWorkspaceSync as EventListener);
+    };
+  }, [isConnected, currentSchema?.id]);
 
   // Real database collaboration functions
   const handleSendInvitation = async () => {
@@ -344,7 +387,8 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
         joinCode,
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-        status: 'pending'
+        status: 'pending',
+        memberExpiryDuration: memberDuration
       });
 
       if (invitationResponse.data) {
@@ -398,7 +442,9 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
         id: crypto.randomUUID(),
         username: invitation.inviteeUsername,
         role: invitation.role,
-        joinedAt: new Date().toISOString()
+        joinedAt: new Date().toISOString(),
+        expiresAt: invitation.memberExpiresAt ? invitation.memberExpiresAt : null,
+        invitedBy: invitation.inviterUsername
       });
 
       if (memberResponse.data) {
@@ -436,15 +482,86 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
     const member = currentSchema.members.find(m => m.id === memberId);
     if (!member) return;
 
-    if (confirm(`Are you sure you want to remove ${member.username} from the workspace?`)) {
-      removeWorkspaceMember(memberId);
-      
-      // Update real database
+    // Check if current user has permission to remove members
+    const currentUser = currentSchema.members.find(m => m.username === 'current_user');
+    if (!currentUser || (currentUser.role !== 'owner' && !currentUser.permissions?.canRemoveMembers)) {
+      alert('You do not have permission to remove members');
+      return;
+    }
+
+    // Prevent removing the owner
+    if (member.role === 'owner') {
+      alert('Cannot remove the workspace owner');
+      return;
+    }
+
+    const confirmMessage = member.expiresAt && new Date(member.expiresAt) > new Date()
+      ? `Are you sure you want to remove ${member.username} from the workspace? This member has access until ${new Date(member.expiresAt).toLocaleDateString()}.`
+      : `Are you sure you want to remove ${member.username} from the workspace?`;
+
+    if (confirm(confirmMessage)) {
       try {
-        await api.delete(`/api/members/${memberId}`);
-        await syncWorkspaceWithMongoDB();
+        // Update local state immediately for better UX
+        removeWorkspaceMember(memberId);
+        
+        // Update real database
+        const response = await api.delete(`/api/members/${memberId}`);
+        
+        if (response.status === 200) {
+          console.log('✅ Member removed successfully from database');
+          
+          // Broadcast member removal to other team members
+          window.dispatchEvent(new CustomEvent('database-operation', {
+            detail: {
+              operation: 'member_removed',
+              data: {
+                memberId,
+                memberUsername: member.username,
+                removedBy: 'current_user',
+                timestamp: new Date()
+              },
+              userId: 'current_user',
+              username: 'current_user',
+              schemaId: currentSchema.id
+            }
+          }));
+
+          // Sync workspace with MongoDB
+          await syncWorkspaceWithMongoDB();
+          
+          // Show success message
+          alert(`${member.username} has been removed from the workspace`);
+        } else {
+          throw new Error('Failed to remove member from database');
+        }
       } catch (error) {
-        console.error('Failed to update database:', error);
+        console.error('❌ Failed to remove member:', error);
+        
+        // Revert local changes if database update failed
+        try {
+          const memberData = {
+            id: member.id,
+            username: member.username,
+            role: member.role,
+            joinedAt: member.joinedAt,
+            expiresAt: member.expiresAt,
+            invitedBy: member.invitedBy,
+            permissions: member.permissions,
+            isActive: member.isActive
+          };
+          
+          // Re-add member to local state
+          setCurrentSchema(prev => ({
+            ...prev,
+            members: [...prev.members, memberData],
+            updatedAt: new Date()
+          }));
+          
+        } catch (revertError) {
+          console.error('❌ Failed to revert member removal:', revertError);
+        }
+        
+        alert('Failed to remove member. Please try again.');
       }
     }
   };
@@ -475,6 +592,64 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
     
     // Sync with MongoDB
     syncWorkspaceWithMongoDB();
+  };
+
+  const handleDatabaseOperationEvent = (message: any) => {
+    const { operation, data } = message;
+    switch (operation) {
+      case 'member_added':
+        if (data.member) {
+          addTable(data.member); // Assuming member data is a table
+        }
+        break;
+      case 'member_updated':
+        if (data.memberId && data.updates) {
+          updateTable(data.memberId, data.updates);
+        }
+        break;
+      case 'member_removed':
+        if (data.memberId) {
+          removeTable(data.memberId);
+        }
+        break;
+      case 'invitation_accepted':
+        if (data.invitation) {
+          // Add member from invitation
+          addTable(data.invitation);
+        }
+        break;
+      case 'invitation_expired':
+        if (data.invitationId) {
+          // Remove invitation
+          removeTable(data.invitationId);
+        }
+        break;
+      case 'invitation_rejected':
+        if (data.invitationId) {
+          // Remove invitation
+          removeTable(data.invitationId);
+        }
+        break;
+    }
+    syncWorkspaceWithMongoDB();
+  };
+
+  const handleWorkspaceSyncEvent = (message: any) => {
+    const { syncType, data } = message;
+    if (syncType === 'members_synced') {
+      setCollaborators(data.members.map((member: any) => ({
+        userId: member.id,
+        username: member.username,
+        role: member.role as 'admin' | 'editor' | 'viewer',
+        status: 'online' as const,
+        currentAction: 'Working on schema',
+        joinedAt: member.joinedAt
+      })));
+      setCollaborationStatus(prev => ({
+        ...prev,
+        activeUsers: data.members.length
+      }));
+    }
   };
 
   const addRealtimeEvent = (type: RealtimeEvent['type'], userId: string, username: string, data: any) => {
@@ -778,6 +953,30 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
                   </div>
                 </div>
 
+                {/* Member Duration Selection */}
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                    Member Access Duration
+                  </label>
+                  <select
+                    value={memberDuration}
+                    onChange={(e) => setMemberDuration(e.target.value as '1day' | '1week' | '1month' | 'never')}
+                    className="w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-xl bg-white dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-purple-500 focus:border-purple-500 transition-all duration-200"
+                    disabled={isInviting}
+                  >
+                    <option value="never">Permanent Access</option>
+                    <option value="1day">1 Day</option>
+                    <option value="1week">1 Week</option>
+                    <option value="1month">1 Month</option>
+                  </select>
+                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                    {memberDuration === 'never' 
+                      ? 'Member will have permanent access until manually removed'
+                      : `Member access will automatically expire in ${memberDuration === '1day' ? '1 day' : memberDuration === '1week' ? '1 week' : '1 month'}`
+                    }
+                  </p>
+                </div>
+
                 {/* Send Button */}
                 <button
                   onClick={handleSendInvitation}
@@ -943,45 +1142,83 @@ const [collaborationStatus, setCollaborationStatus] = useState<CollaborationStat
               </div>
               
               <div className="space-y-3">
-                {currentSchema.members.map(member => (
-                  <div key={member.id} className="flex items-center justify-between p-4 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl hover:shadow-md transition-all duration-200">
-                    <div className="flex items-center gap-4">
-                      <div className="w-12 h-12 bg-gradient-to-br from-purple-100 to-pink-100 dark:from-purple-900/20 dark:to-pink-900/20 rounded-full flex items-center justify-center">
-                        <Users className="w-6 h-6 text-purple-600 dark:text-purple-400" />
-                      </div>
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <p className="font-medium text-gray-900 dark:text-white">
-                            {member.username}
-                          </p>
-                          {member.username === 'current_user' && (
-                            <span className="text-xs bg-blue-100 dark:bg-blue-900/20 text-blue-800 dark:text-blue-200 px-2 py-1 rounded-full">
-                              You
-                            </span>
+                {currentSchema.members.map(member => {
+                  const isOwner = member.role === 'owner' || member.username === currentSchema.ownerId || member.username === 'current_user';
+                  const isCurrentUser = member.username === 'current_user';
+                  const hasExpiry = member.expiresAt && new Date(member.expiresAt) > new Date();
+                  const isExpired = member.expiresAt && new Date(member.expiresAt) <= new Date();
+                  
+                  return (
+                    <div key={member.id} className={`flex items-center justify-between p-4 border border-gray-200 dark:border-gray-700 rounded-xl hover:shadow-md transition-all duration-200 ${
+                      isExpired ? 'bg-red-50 dark:bg-red-900/10 border-red-200 dark:border-red-800' : 'bg-white dark:bg-gray-800'
+                    }`}>
+                      <div className="flex items-center gap-4">
+                        <div className={`w-12 h-12 rounded-full flex items-center justify-center ${
+                          isOwner 
+                            ? 'bg-gradient-to-br from-yellow-100 to-orange-100 dark:from-yellow-900/20 dark:to-orange-900/20'
+                            : 'bg-gradient-to-br from-purple-100 to-pink-100 dark:from-purple-900/20 dark:to-pink-900/20'
+                        }`}>
+                          {isOwner ? (
+                            <Crown className="w-6 h-6 text-yellow-600 dark:text-yellow-400" />
+                          ) : (
+                            <Users className="w-6 h-6 text-purple-600 dark:text-purple-400" />
                           )}
                         </div>
-                        <p className="text-sm text-gray-500 dark:text-gray-400">
-                          Joined {member.joinedAt.toLocaleDateString()}
-                        </p>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <p className="font-medium text-gray-900 dark:text-white">
+                              {member.username}
+                            </p>
+                            {isCurrentUser && (
+                              <span className="text-xs bg-blue-100 dark:bg-blue-900/20 text-blue-800 dark:text-blue-200 px-2 py-1 rounded-full">
+                                You
+                              </span>
+                            )}
+                            {isOwner && (
+                              <span className="text-xs bg-yellow-100 dark:bg-yellow-900/20 text-yellow-800 dark:text-yellow-200 px-2 py-1 rounded-full flex items-center gap-1">
+                                <Crown className="w-3 h-3" />
+                                Owner
+                              </span>
+                            )}
+                            {isExpired && (
+                              <span className="text-xs bg-red-100 dark:bg-red-900/20 text-red-800 dark:text-red-200 px-2 py-1 rounded-full">
+                                Expired
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-sm text-gray-500 dark:text-gray-400">
+                            <div>Joined {member.joinedAt.toLocaleDateString()}</div>
+                            {hasExpiry && !isExpired && (
+                              <div className="text-orange-600 dark:text-orange-400">
+                                Expires: {new Date(member.expiresAt!).toLocaleDateString()}
+                              </div>
+                            )}
+                            {isExpired && (
+                              <div className="text-red-600 dark:text-red-400">
+                                Expired: {new Date(member.expiresAt!).toLocaleDateString()}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className={`px-3 py-1 text-xs font-medium rounded-full ${getRoleBadgeColor(isOwner ? 'owner' : member.role)}`}>
+                          {isOwner ? 'owner' : member.role}
+                          {isOwner && <Crown className="w-3 h-3 inline ml-1" />}
+                        </span>
+                        {!isOwner && !isCurrentUser && (
+                          <button
+                            onClick={() => removeMember(member.id)}
+                            className="p-2 text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors duration-200"
+                            title="Remove member"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </div>
-                    <div className="flex items-center gap-3">
-                      <span className={`px-3 py-1 text-xs font-medium rounded-full ${getRoleBadgeColor(member.role)}`}>
-                        {member.role}
-                        {member.role === 'owner' && <Crown className="w-3 h-3 inline ml-1" />}
-                      </span>
-                      {member.role !== 'owner' && member.username !== 'current_user' && (
-                        <button
-                          onClick={() => removeMember(member.id)}
-                          className="p-2 text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors duration-200"
-                          title="Remove member"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>
